@@ -22,6 +22,7 @@ import static java.security.AccessController.doPrivileged;
 import static org.wildfly.httpclient.transaction.ClientHandlers.xidArrayHttpBodyDecoder;
 import static org.wildfly.httpclient.transaction.ClientHandlers.xidHttpBodyDecoder;
 import static org.wildfly.httpclient.transaction.Constants.NEW_TRANSACTION;
+import static org.wildfly.httpclient.transaction.Constants.XID_LIST;
 
 import io.undertow.client.ClientRequest;
 import org.jboss.marshalling.Unmarshaller;
@@ -94,7 +95,7 @@ public class HttpRemoteTransactionPeer implements RemoteTransactionPeer {
         if (unmarshaller != null) {
             targetContext.sendRequest(request, sslContext, authenticationConfiguration, null,
                     new HttpSubordinateTransactionHandle.SubordinateTransactionStickinessHandler(),
-                    xidArrayHttpBodyDecoder(unmarshaller, result), result::completeExceptionally, NEW_TRANSACTION, null);
+                    xidArrayHttpBodyDecoder(unmarshaller, result), result::completeExceptionally, XID_LIST, null);
         }
         try {
             return result.get();

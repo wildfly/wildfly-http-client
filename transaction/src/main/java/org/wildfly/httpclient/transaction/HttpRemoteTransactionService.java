@@ -50,6 +50,9 @@ public class HttpRemoteTransactionService {
     }
 
     private void registerHandler(final RoutingHandler routingHandler, final RequestType requestType) {
-        routingHandler.add(requestType.getMethod(), requestType.getPath(), serverHandlers.handlerOf(requestType));
+        // The client appends the parent node name to the recovery path (see RequestBuilder.setRequestPath),
+        // so the route has to accept that trailing path segment. The handler itself reads the name from a header.
+        final String path = requestType == RequestType.XA_RECOVER ? requestType.getPath() + "/{parentName}" : requestType.getPath();
+        routingHandler.add(requestType.getMethod(), path, serverHandlers.handlerOf(requestType));
     }
 }

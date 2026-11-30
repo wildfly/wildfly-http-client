@@ -18,6 +18,10 @@
 
 package org.wildfly.httpclient.transaction;
 
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+
+import java.net.URI;
 import java.util.Hashtable;
 import java.util.Map;
 import java.util.Random;
@@ -43,6 +47,8 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.wildfly.common.annotation.NotNull;
 import org.wildfly.httpclient.common.HTTPTestServer;
+import org.wildfly.httpclient.common.HttpTargetContext;
+import org.wildfly.httpclient.common.WildflyHttpContext;
 import org.wildfly.transaction.client.ImportResult;
 import org.wildfly.transaction.client.LocalTransactionContext;
 import org.wildfly.transaction.client.RemoteUserTransaction;
@@ -59,6 +65,9 @@ import io.undertow.server.handlers.CookieImpl;
  */
 @RunWith(HTTPTestServer.class)
 public class SimpleTransactionOperationsTestCase {
+
+    private static final String RECOVERY_PARENT = "coordinator-0";
+    private static final Xid RECOVERED_XID = new SimpleXid(0x4a42, new byte[] {1, 2, 3}, new byte[] {4});
 
     static volatile Xid lastXid;
     static final Map<Xid, TestTransaction> transactions = new ConcurrentHashMap<>();
@@ -192,6 +201,9 @@ public class SimpleTransactionOperationsTestCase {
 
                     @Override
                     public Xid[] recover(int flag, String parentName) throws XAException {
+                        if (RECOVERY_PARENT.equals(parentName)) {
+                            return new Xid[] { RECOVERED_XID };
+                        }
                         throw new RuntimeException();
                     }
                 };
@@ -298,6 +310,19 @@ public class SimpleTransactionOperationsTestCase {
 
     }
 
+
+    @Test
+    public void testRecoverReachesTheServer() throws Exception {
+        final HttpTargetContext targetContext =
+                WildflyHttpContext.getCurrent().getTargetContext(new URI(HTTPTestServer.getDefaultServerURL()));
+        final HttpRemoteTransactionPeer peer = new HttpRemoteTransactionPeer(targetContext, null, null);
+
+        final Xid[] recovered = peer.recover(XAResource.TMSTARTRSCAN, RECOVERY_PARENT);
+
+        assertEquals(1, recovered.length);
+        assertEquals(RECOVERED_XID.getFormatId(), recovered[0].getFormatId());
+        assertArrayEquals(RECOVERED_XID.getGlobalTransactionId(), recovered[0].getGlobalTransactionId());
+    }
 
     private static final class TestTransaction implements Transaction {
 

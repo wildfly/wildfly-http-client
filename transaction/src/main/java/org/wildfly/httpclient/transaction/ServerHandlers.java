@@ -24,6 +24,7 @@ import static org.wildfly.httpclient.common.ByteOutputs.byteOutputOf;
 import static org.wildfly.httpclient.common.HeadersHelper.getRequestHeader;
 import static org.wildfly.httpclient.common.HeadersHelper.putResponseHeader;
 import static org.wildfly.httpclient.transaction.Constants.NEW_TRANSACTION;
+import static org.wildfly.httpclient.transaction.Constants.XID_LIST;
 import static org.wildfly.httpclient.transaction.Constants.OPC_QUERY_PARAMETER;
 import static org.wildfly.httpclient.transaction.Constants.RECOVERY_FLAGS;
 import static org.wildfly.httpclient.transaction.Constants.RECOVERY_PARENT_NAME;
@@ -33,6 +34,7 @@ import static org.wildfly.httpclient.transaction.Serializer.deserializeXid;
 import static org.wildfly.httpclient.transaction.Serializer.serializeXid;
 import static org.wildfly.httpclient.transaction.Serializer.serializeXidArray;
 
+import javax.transaction.xa.XAException;
 import io.undertow.server.HttpHandler;
 import io.undertow.server.HttpServerExchange;
 import io.undertow.util.HttpString;
@@ -131,7 +133,10 @@ final class ServerHandlers {
                 unmarshaller.finish();
             }
 
-            final ImportResult<LocalTransaction> transaction = ctx.findOrImportTransaction(simpleXid, 0);
+            final ImportResult<LocalTransaction> transaction = ctx.findOrImportTransaction(simpleXid, 0, true);
+            if (transaction == null) {
+                throw new XAException(XAException.XAER_NOTA);
+            }
             transaction.getTransaction().performFunction((ExceptionBiFunction<ImportResult<LocalTransaction>, HttpServerExchange, Void, Exception>) (o, exchange2) -> {
                 handleImpl(exchange2, o);
                 return null;
@@ -193,6 +198,8 @@ final class ServerHandlers {
 
         @Override
         protected void processRequest(final HttpServerExchange exchange) throws Exception {
+            putResponseHeader(exchange, CONTENT_TYPE, XID_LIST);
+
             final String flagsString = getRequestHeader(exchange, RECOVERY_FLAGS);
             final int flags = Integer.parseInt(flagsString);
             final String parentName = getRequestHeader(exchange, RECOVERY_PARENT_NAME);
