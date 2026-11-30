@@ -42,6 +42,10 @@ final class Constants {
     // params
     static final String OPC_QUERY_PARAMETER = "opc";
 
+    // A server that receives a request addressed to another node refuses it with an XAER_RMFAIL
+    // XAException whose message starts with this prefix. The client retries such a request.
+    static final String MISDIRECTED_REQUEST = "Misdirected request: ";
+
     // protocols
     static final String HTTP_SCHEME = "http";
     static final String HTTPS_SCHEME = "https";

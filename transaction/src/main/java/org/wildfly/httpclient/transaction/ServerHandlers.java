@@ -23,6 +23,7 @@ import static org.wildfly.httpclient.common.ByteInputs.byteInputOf;
 import static org.wildfly.httpclient.common.ByteOutputs.byteOutputOf;
 import static org.wildfly.httpclient.common.HeadersHelper.getRequestHeader;
 import static org.wildfly.httpclient.common.HeadersHelper.putResponseHeader;
+import static org.wildfly.httpclient.transaction.Constants.MISDIRECTED_REQUEST;
 import static org.wildfly.httpclient.transaction.Constants.NEW_TRANSACTION;
 import static org.wildfly.httpclient.transaction.Constants.XID_LIST;
 import static org.wildfly.httpclient.transaction.Constants.OPC_QUERY_PARAMETER;
@@ -46,6 +47,7 @@ import org.wildfly.common.function.ExceptionBiFunction;
 import org.wildfly.httpclient.common.AbstractServerHttpHandler;
 import org.wildfly.httpclient.common.ContentType;
 import org.wildfly.httpclient.common.HttpMarshallerFactory;
+import org.wildfly.httpclient.common.HttpStickinessHelper;
 import org.wildfly.transaction.client.ImportResult;
 import org.wildfly.transaction.client.LocalTransaction;
 import org.wildfly.transaction.client.LocalTransactionContext;
@@ -122,6 +124,7 @@ final class ServerHandlers {
 
         @Override
         protected void processRequest(final HttpServerExchange exchange) throws Exception {
+            refuseIfAddressedToAnotherNode(exchange);
             final HttpMarshallerFactory httpMarshallerFactory = getHttpMarshallerFactory(exchange);
             final Unmarshaller unmarshaller = httpMarshallerFactory.createUnmarshaller();
             final InputStream is = exchange.getInputStream();
@@ -144,6 +147,29 @@ final class ServerHandlers {
         }
 
         protected void handleImpl(HttpServerExchange exchange, ImportResult<LocalTransaction> localTransactionImportResult) throws Exception {}
+
+        /**
+         * Refuses a request that the client addressed to another node, before it touches any transaction.
+         * <p>
+         * A load balancer is free to ignore the {@code StrictStickinessHost} header, so a request can reach
+         * a node that does not hold the transaction. Such a node would otherwise answer {@code XAER_NOTA},
+         * which a coordinator reads as "already finished". The refusal is an {@code XAER_RMFAIL}, which means
+         * "try again", and the connection is closed so that the retry is balanced afresh.
+         */
+        private static void refuseIfAddressedToAnotherNode(final HttpServerExchange exchange) throws Exception {
+            final String intendedNode = HttpStickinessHelper.getStrictStickinessHost(exchange);
+            if (intendedNode == null) {
+                return;
+            }
+            final String thisNode = System.getProperty("jboss.node.name");
+            if (thisNode == null || intendedNode.equals(thisNode)) {
+                return;
+            }
+            exchange.setPersistent(false);
+            final XAException refusal = new XAException(MISDIRECTED_REQUEST + "addressed to node " + intendedNode + ", received by node " + thisNode);
+            refusal.errorCode = XAException.XAER_RMFAIL;
+            throw refusal;
+        }
     }
 
     private static final class BeginHandler extends AbstractTransactionHandler {

@@ -20,12 +20,15 @@ package org.wildfly.httpclient.transaction;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 import java.net.URI;
 import java.util.Hashtable;
 import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.naming.Context;
 import javax.naming.InitialContext;
 import javax.naming.NamingException;
@@ -42,11 +45,13 @@ import javax.transaction.xa.XAException;
 import javax.transaction.xa.XAResource;
 import javax.transaction.xa.Xid;
 
+import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.wildfly.common.annotation.NotNull;
 import org.wildfly.httpclient.common.HTTPTestServer;
+import org.wildfly.httpclient.common.HttpStickinessHelper;
 import org.wildfly.httpclient.common.HttpTargetContext;
 import org.wildfly.httpclient.common.WildflyHttpContext;
 import org.wildfly.transaction.client.ImportResult;
@@ -69,10 +74,18 @@ public class SimpleTransactionOperationsTestCase {
     private static final String RECOVERY_PARENT = "coordinator-0";
     private static final Xid RECOVERED_XID = new SimpleXid(0x4a42, new byte[] {1, 2, 3}, new byte[] {4});
 
+    private static final String NODE_NAME_PROPERTY = "jboss.node.name";
+
+    static final AtomicInteger commits = new AtomicInteger();
     static volatile Xid lastXid;
     static final Map<Xid, TestTransaction> transactions = new ConcurrentHashMap<>();
 
     private volatile Transaction current;
+
+    @After
+    public void clearNodeName() {
+        System.clearProperty(NODE_NAME_PROPERTY);
+    }
 
     @Before
     public void setup() {
@@ -171,7 +184,7 @@ public class SimpleTransactionOperationsTestCase {
 
                             @Override
                             public void commit(boolean onePhase) throws XAException {
-
+                                commits.incrementAndGet();
                             }
                         }, false);
                     }
@@ -322,6 +335,86 @@ public class SimpleTransactionOperationsTestCase {
         assertEquals(1, recovered.length);
         assertEquals(RECOVERED_XID.getFormatId(), recovered[0].getFormatId());
         assertArrayEquals(RECOVERED_XID.getGlobalTransactionId(), recovered[0].getGlobalTransactionId());
+    }
+
+    /**
+     * A node that is not the one the client addressed must refuse the commit without touching the transaction,
+     * and the client must report a retryable failure, never "already finished" (XAER_NOTA).
+     */
+    @Test
+    public void testCommitAddressedToAnotherNodeIsRefused() throws Exception {
+        System.setProperty(NODE_NAME_PROPERTY, "node-b");
+        final SubordinateTransactionControl control = pinnedControl("node-a");
+        commits.set(0);
+
+        try {
+            control.commit(false);
+            fail("A commit addressed to another node must not succeed");
+        } catch (XAException e) {
+            assertEquals(XAException.XAER_RMFAIL, e.errorCode);
+            assertTrue(e.getMessage(), e.getMessage().startsWith(Constants.MISDIRECTED_REQUEST));
+        }
+        assertEquals("The refusing node must not have committed anything", 0, commits.get());
+    }
+
+    @Test
+    public void testCommitAddressedToThisNodeIsServed() throws Exception {
+        System.setProperty(NODE_NAME_PROPERTY, "node-a");
+        final SubordinateTransactionControl control = pinnedControl("node-a");
+        commits.set(0);
+
+        control.commit(false);
+
+        assertEquals(1, commits.get());
+    }
+
+    /** A request that names no node (an older client, or a transaction that was never pinned) is served as before. */
+    @Test
+    public void testCommitWithoutIntendedNodeIsServed() throws Exception {
+        System.setProperty(NODE_NAME_PROPERTY, "node-b");
+        final SubordinateTransactionControl control = pinnedControl(null);
+        commits.set(0);
+
+        control.commit(false);
+
+        assertEquals(1, commits.get());
+    }
+
+    /** The client sends the commit again until the node it addressed answers. */
+    @Test
+    public void testRefusedCommitIsSentAgainUntilTheOwnerAnswers() throws Exception {
+        System.setProperty(NODE_NAME_PROPERTY, "node-b");
+        final SubordinateTransactionControl control = pinnedControl("node-a");
+        commits.set(0);
+
+        final Thread owner = new Thread(() -> {
+            try {
+                Thread.sleep(400);
+            } catch (InterruptedException ignored) {
+                return;
+            }
+            System.setProperty(NODE_NAME_PROPERTY, "node-a");
+        });
+        owner.start();
+        try {
+            control.commit(false);
+        } finally {
+            owner.join();
+        }
+
+        assertEquals("Exactly one attempt must have been served", 1, commits.get());
+    }
+
+    private SubordinateTransactionControl pinnedControl(final String route) throws Exception {
+        final HttpTargetContext targetContext =
+                WildflyHttpContext.getCurrent().getTargetContext(new URI(HTTPTestServer.getDefaultServerURL()));
+        final TestTransaction transaction = new TestTransaction();
+        transactions.put(transaction.getXid(), transaction);
+        final Xid xid = transaction.getXid();
+        if (route != null) {
+            targetContext.setTransactionStickiness(HttpStickinessHelper.stickinessKey(xid.getFormatId(), xid.getGlobalTransactionId()), route, "session");
+        }
+        return new HttpRemoteTransactionPeer(targetContext, null, null).lookupXid(xid);
     }
 
     private static final class TestTransaction implements Transaction {

@@ -22,6 +22,7 @@ import static java.lang.Boolean.TRUE;
 import static java.lang.Boolean.parseBoolean;
 import static org.wildfly.httpclient.transaction.ClientHandlers.xidHttpBodyEncoder;
 import static org.wildfly.httpclient.transaction.ClientHandlers.emptyHttpBodyDecoder;
+import static org.wildfly.httpclient.transaction.Constants.MISDIRECTED_REQUEST;
 import static org.wildfly.httpclient.transaction.Constants.READ_ONLY;
 import static org.wildfly.httpclient.transaction.RequestType.XA_BEFORE_COMPLETION;
 import static org.wildfly.httpclient.transaction.RequestType.XA_COMMIT;
@@ -53,6 +54,10 @@ import java.util.function.Function;
  * @author <a href="mailto:david.lloyd@redhat.com">David M. Lloyd</a>
  */
 class HttpSubordinateTransactionHandle implements SubordinateTransactionControl {
+
+    // Upper bound for sending one operation again after a node refused it as misdirected: about two seconds.
+    private static final int MISDIRECTED_MAX_ATTEMPTS = 20;
+    private static final long MISDIRECTED_PAUSE_MILLIS = 100;
 
     private final HttpTargetContext targetContext;
     private final Xid id;
@@ -124,7 +129,35 @@ class HttpSubordinateTransactionHandle implements SubordinateTransactionControl 
         processOperation(requestType, null, null);
     }
 
+    /**
+     * Sends the operation and, when a node refuses it because it was addressed to another node (a load balancer
+     * ignored the {@code StrictStickinessHost} header), sends it again. The refusing node closes the connection,
+     * so each attempt is balanced afresh. The refusal is final only after all attempts have failed, and is then
+     * reported as {@code XAER_RMFAIL} ("try again later") and never as {@code XAER_NOTA} ("already finished").
+     */
     private <T> T processOperation(RequestType requestType, Function<ResponseContext, T> resultFunction, Boolean onePhase) throws XAException {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                return processOperationOnce(requestType, resultFunction, onePhase);
+            } catch (XAException e) {
+                if (!isMisdirected(e) || attempt >= MISDIRECTED_MAX_ATTEMPTS) {
+                    throw e;
+                }
+            }
+            try {
+                Thread.sleep(MISDIRECTED_PAUSE_MILLIS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw HttpRemoteTransactionMessages.MESSAGES.interruptedXA(XAException.XAER_RMERR);
+            }
+        }
+    }
+
+    private static boolean isMisdirected(XAException e) {
+        return e.errorCode == XAException.XAER_RMFAIL && e.getMessage() != null && e.getMessage().startsWith(MISDIRECTED_REQUEST);
+    }
+
+    private <T> T processOperationOnce(RequestType requestType, Function<ResponseContext, T> resultFunction, Boolean onePhase) throws XAException {
         final RequestBuilder builder = new RequestBuilder(targetContext, requestType).setOnePhase(onePhase);
         final ClientRequest request = builder.createRequest();
         final CompletableFuture<T> result = new CompletableFuture<>();
